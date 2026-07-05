@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+.pytest_cache/
+.env
+.env.*
+.ticket-testing-helper.env
+*.log
+*.csv
+.claude/
+.playwright-mcp/
+private/
+*_private_*/
+*_backup_*/

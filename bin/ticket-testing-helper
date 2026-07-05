@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  SOURCE_DIR="$(cd -P -- "$(dirname -- "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="${SOURCE_DIR}/${SOURCE}"
+done
+
+SCRIPT_DIR="$(cd -P -- "$(dirname -- "$SOURCE")" && pwd)"
+WORKSPACE_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+WORKSPACE_CONFIG="${WORKSPACE_DIR}/.ticket-testing-helper.env"
+HOME_CONFIG="${HOME:-}/.ticket-testing-helper.env"
+
+if [[ -f "$HOME_CONFIG" ]]; then
+  source "$HOME_CONFIG"
+fi
+
+if [[ -f "$WORKSPACE_CONFIG" ]]; then
+  source "$WORKSPACE_CONFIG"
+fi
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  ticket-testing-helper <JIRA_TICKET_ID>
+
+Examples:
+  ticket-testing-helper KAN-1
+
+Behavior:
+  By default, generates crisp QA Test Notes and updates the Jira ticket's
+  "Test Notes" section.
+USAGE
+}
+
+DRY_RUN=0
+TICKET_ID=""
+
+while (($#)); do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --dry-run|--no-update)
+      DRY_RUN=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -n "$TICKET_ID" ]]; then
+        echo "Unexpected argument: $1" >&2
+        usage >&2
+        exit 2
+      fi
+      TICKET_ID="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$TICKET_ID" ]]; then
+  echo "Missing Jira ticket id." >&2
+  usage >&2
+  exit 2
+fi
+
+if [[ ! "$TICKET_ID" =~ ^[A-Za-z][A-Za-z0-9_]*-[0-9]+$ ]]; then
+  echo "Invalid Jira ticket id: $TICKET_ID" >&2
+  echo "Expected a key like KAN-1." >&2
+  exit 2
+fi
+
+if command -v codex >/dev/null 2>&1; then
+  CODEX_BIN="$(command -v codex)"
+elif [[ -x "/Applications/Codex.app/Contents/Resources/codex" ]]; then
+  CODEX_BIN="/Applications/Codex.app/Contents/Resources/codex"
+else
+  echo "Codex CLI was not found. Install/open Codex, then try again." >&2
+  exit 127
+fi
+
+JIRA_BASE_URL_VALUE="${JIRA_BASE_URL:-}"
+GITHUB_OWNER_VALUE="${GITHUB_OWNER:-}"
+GITHUB_REPOS_VALUE="${GITHUB_REPOS:-}"
+
+if [[ -z "$JIRA_BASE_URL_VALUE" ]]; then
+  echo "Missing Jira site. Set JIRA_BASE_URL once in ${WORKSPACE_CONFIG}." >&2
+  exit 2
+fi
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  WRITE_INSTRUCTION='Do not update Jira. Print the proposed "Test Notes" section only.'
+else
+  WRITE_INSTRUCTION='Update Jira by adding or replacing a "Test Notes" section in the ticket description. Place it after "QA risk notes" and before "Out of scope" when those sections exist. Keep unrelated ticket content unchanged.'
+fi
+
+LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/ticket-testing-helper-${TICKET_ID}.log.XXXXXX")"
+OUT_FILE="$(mktemp "${TMPDIR:-/tmp}/ticket-testing-helper-${TICKET_ID}.out.XXXXXX")"
+
+echo "Preparing QA Test Notes for ${TICKET_ID}..."
+
+if "$CODEX_BIN" \
+  --ask-for-approval never \
+  -c 'model_reasoning_effort="low"' \
+  exec \
+  -o "$OUT_FILE" \
+  --skip-git-repo-check \
+  --sandbox workspace-write \
+  -C "$WORKSPACE_DIR" \
+  - >"$LOG_FILE" 2>&1 <<PROMPT
+Read and follow ${WORKSPACE_DIR}/ticket-testing-helper/SKILL.md.
+
+Ticket id: ${TICKET_ID}
+Jira site: ${JIRA_BASE_URL_VALUE}
+GitHub owner allow-list: ${GITHUB_OWNER_VALUE:-not set; infer from linked PR URLs}
+GitHub repo allow-list: ${GITHUB_REPOS_VALUE:-not set; infer from linked PR URLs}
+
+Task:
+- Analyze the Jira ticket and linked GitHub PR(s).
+- Generate crisp but full-context QA notes: short, exact, actionable, and not vague.
+- Include changed areas, expected values, validation checks, regression areas, and test evidence when available.
+- Fast path: fetch the Jira ticket once, inspect description/comments/remote links for GitHub PR URLs, then fetch only those PRs.
+- If no PR URL is found, do at most one scoped GitHub PR lookup inside the configured owner/repo allow-list. Do not do broad GitHub searches.
+- Do not inspect PR comments, reviews, or review threads unless the ticket or PR body explicitly says QA notes are there.
+- Keep the terminal response short: ticket URL, PR URL(s), and the Test Notes content.
+- ${WRITE_INSTRUCTION}
+- In your final answer, include the ticket URL, linked PR URL(s), and the exact Test Notes content generated.
+PROMPT
+then
+  cat "$OUT_FILE"
+  rm -f "$LOG_FILE" "$OUT_FILE"
+else
+  STATUS=$?
+  if [[ -s "$LOG_FILE" ]] && grep -q "turn interrupted" "$LOG_FILE"; then
+    echo "Stopped."
+    rm -f "$LOG_FILE" "$OUT_FILE"
+    exit 130
+  fi
+  echo "Could not finish ${TICKET_ID}. Technical log: ${LOG_FILE}" >&2
+  if [[ -s "$LOG_FILE" ]]; then
+    echo "Last log lines:" >&2
+    tail -n 20 "$LOG_FILE" >&2
+  fi
+  rm -f "$OUT_FILE"
+  exit "$STATUS"
+fi
